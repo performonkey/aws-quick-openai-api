@@ -417,6 +417,13 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
   let currentUrl = url;
   let mergedCookie = cleanCookie;
   let resp;
+  const reportTimeout = (error) => {
+    if (error.name !== 'TimeoutError') throw error;
+    throw new Error(
+      `Quick web validation aborted due to timeout after ${WEB_CONFIG_TIMEOUT_MS / 1000}s (host: ${new URL(currentUrl).hostname}). Check connectivity from the Node.js terminal to this host and retry.`,
+      { cause: error },
+    );
+  };
   // 若同域或跳转到另一区域的 quicksight.aws.amazon.com / quick.aws.com，自动携带 Cookie 跟随（最多 4 跳）
   for (let hop = 0; hop < 4; hop++) {
     resp = await fetch(currentUrl, {
@@ -428,7 +435,7 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
         Accept: 'text/html,application/xhtml+xml',
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       },
-    });
+    }).catch(reportTimeout);
 
     const setCookies = typeof resp.headers.getSetCookie === 'function'
       ? resp.headers.getSetCookie()
@@ -466,7 +473,7 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
     throw new Error(`Failed to fetch ${currentUrl}: HTTP ${resp.status}`);
   }
 
-  const html = await resp.text();
+  const html = await resp.text().catch(reportTimeout);
   const pageConfig = extractScriptJsonById(html, 'page-config');
   const clientConfig = extractScriptJsonById(html, 'client-config');
 
@@ -681,6 +688,7 @@ async function runCredsCommand(flags) {
     creds = await fetchWebConfigWithCookie({ cookie, region, accountAlias: detectedAlias, endpointOverride });
   } catch (err) {
     // 若已有缓存 cookie 失效，重新打印登录 URL 引导输入新 Cookie
+    if (err.cause?.name === 'TimeoutError') throw err;
     if (existing?.cookie && !flags.cookie && flags.relogin !== 'true') {
       process.stderr.write(`[quick-openai] Cached cookie invalid (${err.message}).\n`);
       rawInput = await promptForCookieInteractive(loginUrl);
