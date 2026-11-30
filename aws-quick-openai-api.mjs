@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * 独立命令行程序（纯 Node.js 标准库实现，零第三方依赖）：
- *   1. creds : 基于浏览器扩展机制获取凭证（首次打印登录 URL，提示粘贴 Cookie 并提取 page-config/csrfToken）
+ *   1. creds : 从 AWS Quick 网页获取凭证（首次打印登录 URL，提示粘贴 Cookie 并提取 page-config/csrfToken）
  *   2. serve : 通过环境变量/JSON 文件读取凭证，暴露为标准 OpenAI Compatible API（支持自动刷新 csrfToken）
  */
 
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { subscribe } from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,8 +18,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_CREDS_FILE = path.resolve(__dirname, './credentials.json');
 const DEFAULT_SESSIONS_FILE = path.resolve(process.cwd(), './sessions.json');
-const EXT_VERSION = '1.0.13657.0';
-const EXT_REFRESH_INTERVAL_SEC = 50 * 60; // 对齐 ext/background.js 每 50 分钟刷新一次
+const WEB_REFRESH_INTERVAL_SEC = 50 * 60;
+const WEB_CONFIG_TIMEOUT_MS = 15_000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -266,8 +267,8 @@ function decodeGatewayFrame(bytes) {
   return decoded;
 }
 
-// 浏览器扩展 (wsproxy-protocol=rpc-v2-cbor) 专用编解码（对齐 ext/AppContext.js）
-function encodeExtensionFrame(obj) {
+// Quick WebSocket 代理的 RPC v2 CBOR 编解码
+function encodeWebProxyFrame(obj) {
   const out = [];
   cborEnc({ payload: encoder.encode(JSON.stringify(obj)) }, out);
   return esEncode(
@@ -280,7 +281,7 @@ function encodeExtensionFrame(obj) {
   );
 }
 
-function decodeExtensionFrame(bytes) {
+function decodeWebProxyFrame(bytes) {
   const { headers, payload } = esDecodeFrame(bytes);
   const msgType = headers[':message-type'] || '';
   const eventType = headers[':event-type'] || headers[':exception-type'] || '';
@@ -323,15 +324,12 @@ function decodeExtensionFrame(bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. 浏览器扩展机制：打印登录 URL、读取 Cookie、拉取 /sn/start 解析 page-config
+// 1. 网页凭证：读取 Cookie 和 page-config
 // ---------------------------------------------------------------------------
 
-function buildExtensionLoginUrl({ region = 'us-east-1', accountAlias = '', loginMode = 'social' } = {}) {
-  if (loginMode === 'enterprise' || accountAlias) {
-    const base = `https://${region}.quicksight.aws.amazon.com/sn/qbs-chrome-extension-redirect?qs-signin-user-auth=false`;
-    return accountAlias ? `${base}&directory_alias=${encodeURIComponent(accountAlias)}` : base;
-  }
-  return 'https://profile.aws.amazon.com/#/discovery/quicksight?autologin=true&discovery_state=sn%2Fqbs-chrome-extension-redirect';
+function buildWebChatUrl({ accountAlias = '', endpointOverride = '' } = {}) {
+  const origin = new URL(endpointOverride || 'https://quick.aws.com').origin;
+  return new URL(getQuickAccountPath('start/chat', accountAlias), origin).href;
 }
 
 function normalizeCookieInput(raw) {
@@ -400,27 +398,21 @@ function extractScriptJsonById(html, id) {
   return JSON.parse(decoded);
 }
 
-function getExtensionPathPrefix(subPath, accountAlias) {
+function getQuickAccountPath(subPath, accountAlias) {
   const clean = subPath.replace(/^\/+/, '');
   return accountAlias ? `/sn/account/${encodeURIComponent(accountAlias)}/${clean}` : `/sn/${clean}`;
 }
 
-async function fetchExtensionConfigWithCookie({ cookie, region = 'us-east-1', accountAlias = '', endpointOverride = '' }) {
+async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountAlias = '', endpointOverride = '' }) {
   const cleanCookie = normalizeCookieInput(cookie);
   if (!cleanCookie) {
     throw new Error('Cookie is empty.');
   }
 
   const resolvedAlias = accountAlias || extractAliasFromRawInput(cookie);
-  const isQuickAwsCom = !endpointOverride && (cleanCookie.includes('aws-ds-access-token=') || String(cookie).includes('quick.aws.com'));
-  const baseEndpoint = endpointOverride
-    ? endpointOverride.replace(/\/+$/, '')
-    : isQuickAwsCom
-    ? 'https://quick.aws.com'
-    : `https://${region}.quicksight.aws.amazon.com`;
-
-  const startPath = getExtensionPathPrefix('start', resolvedAlias);
-  const url = `${baseEndpoint}${startPath}?state=hashArgs%23`;
+  const url = buildWebChatUrl({ accountAlias: resolvedAlias, endpointOverride });
+  const initialOrigin = new URL(url).origin;
+  const signal = AbortSignal.timeout(WEB_CONFIG_TIMEOUT_MS);
 
   let currentUrl = url;
   let mergedCookie = cleanCookie;
@@ -430,9 +422,9 @@ async function fetchExtensionConfigWithCookie({ cookie, region = 'us-east-1', ac
     resp = await fetch(currentUrl, {
       method: 'GET',
       redirect: 'manual',
+      signal,
       headers: {
         Cookie: mergedCookie,
-        'x-amzn-qs-src': `extn-chrome; ${EXT_VERSION}`,
         Accept: 'text/html,application/xhtml+xml',
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       },
@@ -451,15 +443,14 @@ async function fetchExtensionConfigWithCookie({ cookie, region = 'us-east-1', ac
       } catch {
         throw new Error(`Session expired or unauthenticated (HTTP ${resp.status} -> ${loc}). Please sign in again.`);
       }
-      const isQuickHost =
+      const isQuickHost = nextUrl.protocol === 'https:' && (
         nextUrl.hostname.endsWith('.quicksight.aws.amazon.com') ||
+        nextUrl.hostname === 'quicksight.aws.amazon.com' ||
         nextUrl.hostname === 'quick.aws.com' ||
-        nextUrl.hostname.endsWith('.quick.aws.com') ||
-        nextUrl.hostname === '127.0.0.1';
-      if (isQuickHost && !nextUrl.pathname.includes('signin')) {
-        if (!nextUrl.pathname.endsWith('/sn') && !nextUrl.searchParams.has('state')) {
-          nextUrl.searchParams.set('state', 'hashArgs#');
-        }
+        nextUrl.hostname.endsWith('.quick.aws.com')
+      );
+      if (loc && (nextUrl.origin === initialOrigin || isQuickHost) &&
+          !nextUrl.pathname.includes('/signin')) {
         currentUrl = nextUrl.toString();
         continue;
       }
@@ -475,49 +466,34 @@ async function fetchExtensionConfigWithCookie({ cookie, region = 'us-east-1', ac
     throw new Error(`Failed to fetch ${currentUrl}: HTTP ${resp.status}`);
   }
 
-  const effectiveBaseEndpoint = new URL(currentUrl).origin;
-
   const html = await resp.text();
   const pageConfig = extractScriptJsonById(html, 'page-config');
   const clientConfig = extractScriptJsonById(html, 'client-config');
 
-  if (!pageConfig?.csrf) {
-    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const title = titleMatch ? titleMatch[1].trim() : '(no title)';
-    const scriptIds = [...html.matchAll(/<script[^>]+id=["']([^"']+)["']/gi)].map((m) => m[1]);
-    throw new Error(
-      `Could not find page-config csrfToken in response HTML.\n` +
-        `  URL: ${currentUrl} (HTTP ${resp.status})\n` +
-        `  Title: ${title}\n` +
-        `  Script IDs: ${scriptIds.length > 0 ? scriptIds.join(', ') : '(none)'}\n` +
-        `  Preview: ${html.replace(/\s+/g, ' ').slice(0, 260)}`
-    );
+  if (!pageConfig?.csrf || !pageConfig?.awsAccountId) {
+    throw new Error(`Quick web page did not provide CSRF and account configuration. Sign in at ${url} and copy a fresh Cookie from the chat page request.`);
   }
 
   const resolvedRegion = clientConfig?.regionInfo?.currentRegion || region;
-  const available = clientConfig?.regionInfo?.availableRegions || [];
-  const regionEntry = available.find((r) => r.id === resolvedRegion);
-  const serviceEndpoint = regionEntry?.url
-    ? new URL(regionEntry.url).origin
-    : effectiveBaseEndpoint;
+  const serviceEndpoint = new URL(currentUrl).origin;
 
   return {
-    provider: 'extension',
+    provider: 'web',
     cookie: mergedCookie,
     csrfToken: pageConfig.csrf,
     accountId: pageConfig.awsAccountId || '',
     userId: pageConfig.quickSightUserId || '',
-    accountAlias: pageConfig.accountAlias || accountAlias || '',
+    accountAlias: extractAliasFromRawInput(currentUrl) || resolvedAlias || pageConfig.accountAlias || '',
     region: resolvedRegion,
     serviceEndpoint,
     wsHost: new URL(serviceEndpoint).host,
     tenantUrl: serviceEndpoint,
-    usableUntil: Math.floor(Date.now() / 1000) + EXT_REFRESH_INTERVAL_SEC,
+    usableUntil: Math.floor(Date.now() / 1000) + WEB_REFRESH_INTERVAL_SEC,
   };
 }
 
 async function promptForCookieInteractive(loginUrl) {
-  process.stderr.write('\n=== AWS Quick 浏览器扩展登录指引 ===\n');
+  process.stderr.write('\n=== AWS Quick 网页登录指引 ===\n');
   process.stderr.write(`1. 请在浏览器中打开以下登录地址完成登录：\n   ${loginUrl}\n`);
   process.stderr.write('2. 登录完成后进入 Quick 页面，按 F12 打开 DevTools -> Network 面板，\n');
   process.stderr.write('   选中发往 quick.aws.com/sn/account/... 或 quicksight.aws.amazon.com/sn/account/... 的请求，\n');
@@ -596,7 +572,7 @@ async function promptForCookieInteractive(loginUrl) {
   });
 
   const normalized = normalizeCookieInput(raw);
-  process.stderr.write(`[quick-openai] Cookie received (${normalized.length} chars), verifying via /sn/start...\n`);
+  process.stderr.write(`[quick-openai] Cookie received (${normalized.length} chars), verifying via the web chat page...\n`);
   return raw;
 }
 
@@ -655,7 +631,7 @@ function saveCredsToFile(filePath, creds) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   const payload = {
-    provider: creds.provider || 'extension',
+    provider: creds.provider || 'web',
     cookie: creds.cookie || '',
     csrfToken: creds.csrfToken || '',
     serviceEndpoint: creds.serviceEndpoint || creds.tenantUrl || '',
@@ -680,10 +656,10 @@ function shellEscape(val) {
 async function runCredsCommand(flags) {
   const format = (flags.format || 'json').toLowerCase();
   const region = flags.region || 'us-east-1';
-  const accountAlias = flags.alias || '';
-  const endpointOverride = flags.endpoint || '';
   const credsFile = resolveCredsFilePath(flags);
   const existing = loadCredsFromFile(credsFile);
+  const accountAlias = flags.alias || existing?.accountAlias || '';
+  const endpointOverride = flags.endpoint || (existing?.provider === 'web' ? existing.serviceEndpoint : '') || '';
 
   let rawInput = '';
   let cookie = normalizeCookieInput(flags.cookie || '');
@@ -692,25 +668,25 @@ async function runCredsCommand(flags) {
     cookie = existing.cookie;
   }
 
-  const loginUrl = buildExtensionLoginUrl({ region, accountAlias });
+  const loginUrl = buildWebChatUrl({ accountAlias, endpointOverride });
   if (!cookie) {
     rawInput = await promptForCookieInteractive(loginUrl);
     cookie = normalizeCookieInput(rawInput);
   }
 
-  const detectedAlias = accountAlias || extractAliasFromRawInput(rawInput);
+  const detectedAlias = flags.alias || extractAliasFromRawInput(rawInput) || accountAlias;
 
   let creds;
   try {
-    creds = await fetchExtensionConfigWithCookie({ cookie, region, accountAlias: detectedAlias, endpointOverride });
+    creds = await fetchWebConfigWithCookie({ cookie, region, accountAlias: detectedAlias, endpointOverride });
   } catch (err) {
     // 若已有缓存 cookie 失效，重新打印登录 URL 引导输入新 Cookie
     if (existing?.cookie && !flags.cookie && flags.relogin !== 'true') {
       process.stderr.write(`[quick-openai] Cached cookie invalid (${err.message}).\n`);
       rawInput = await promptForCookieInteractive(loginUrl);
       cookie = normalizeCookieInput(rawInput);
-      const retryAlias = accountAlias || extractAliasFromRawInput(rawInput);
-      creds = await fetchExtensionConfigWithCookie({ cookie, region, accountAlias: retryAlias, endpointOverride });
+      const retryAlias = flags.alias || extractAliasFromRawInput(rawInput) || accountAlias;
+      creds = await fetchWebConfigWithCookie({ cookie, region, accountAlias: retryAlias, endpointOverride });
     } else {
       throw err;
     }
@@ -1547,7 +1523,7 @@ class SessionManager {
     const victim = candidates[0];
     const wsSession = victim.activeWsSession;
     victim.activeWsSession = null;
-    logInfo('WS', `Evicting idle extension WS session=${victim.sessionKey} to free connection slot`);
+    logInfo('WS', `Evicting idle web WS session=${victim.sessionKey} to free connection slot`);
     await closeWsSession(wsSession, true);
     await new Promise((r) => setTimeout(r, 300));
     return true;
@@ -1602,7 +1578,7 @@ class SessionManager {
     rec.queue = run.catch(() => {});
     return run.finally(() => {
       rec.inFlight = Math.max(0, rec.inFlight - 1);
-      if (rec.inFlight === 0 && rec.activeWsSession?.isExtension) {
+      if (rec.inFlight === 0 && rec.activeWsSession?.isWeb) {
         if (rec.activeWsSession.idleCloseTimer) clearTimeout(rec.activeWsSession.idleCloseTimer);
         rec.activeWsSession.idleCloseTimer = setTimeout(() => {
           if (rec.inFlight === 0 && rec.activeWsSession) {
@@ -1683,13 +1659,13 @@ function mapQuickToolToClientTool(quickToolName, quickArgs, clientTools) {
 }
 
 function encodeOutboundByMode(sessionState, obj) {
-  if (sessionState.isExtension) return encodeExtensionFrame(obj);
+  if (sessionState.isWeb) return encodeWebProxyFrame(obj);
   if (sessionState.isAidp) return encodeAidpInputEvent(obj);
   return encodeGatewayFrame(obj);
 }
 
 function decodeInboundByMode(sessionState, bytes) {
-  if (sessionState.isExtension) return decodeExtensionFrame(bytes);
+  if (sessionState.isWeb) return decodeWebProxyFrame(bytes);
   if (sessionState.isAidp) return decodeAidpOutputEvent(bytes);
   return decodeGatewayFrame(bytes);
 }
@@ -1735,8 +1711,24 @@ function closeWsSession(sessionState, waitClose = false) {
   return waitPromise;
 }
 
+class QuickWsConnectionError extends Error {}
+
+const pendingWebHandshakes = new Map();
+// Node 的 WebSocket error 事件可能省略握手响应的 HTTP 状态。
+subscribe('undici:request:headers', ({ request, response }) => {
+  if (response.statusCode !== 401) return;
+  const session = pendingWebHandshakes.get(`${request.origin}${request.path}`);
+  if (session) session.handshakeUnauthorized = true;
+});
+
+function releaseWebHandshake(session) {
+  if (!session.handshakeUrl) return;
+  pendingWebHandshakes.delete(session.handshakeUrl);
+  session.handshakeUrl = null;
+}
+
 function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, onThought, onDelta }) {
-  const { ws, isAidp, isExtension, threadId } = sessionState;
+  const { ws, isAidp, isWeb, threadId } = sessionState;
   const sendPayload = (obj) => {
     logDebug('WS', `[${reqId}] send type=${obj.type}`);
     ws.send(encodeOutboundByMode(sessionState, obj));
@@ -1750,6 +1742,7 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
     let resolvedModel = null;
 
     const cleanupListeners = () => {
+      releaseWebHandshake(sessionState);
       ws.removeEventListener('message', onMessage);
       ws.removeEventListener('error', onError);
       ws.removeEventListener('close', onClose);
@@ -1784,11 +1777,6 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
       }
     };
 
-    if (signal) {
-      if (signal.aborted) return onAbort();
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
     const onMessage = (event) => {
       if (settled) return;
       try {
@@ -1800,7 +1788,7 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
         }
         if (!msg || typeof msg !== 'object') return;
 
-        if ((isAidp || isExtension) && msg.type === 'session_established') {
+        if ((isAidp || isWeb) && msg.type === 'session_established') {
           logDebug('WS', `[${reqId}] session_established workingSessionId=${msg.workingSessionId}`);
           sessionState.onEstablished?.();
           return;
@@ -1881,8 +1869,8 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
           logInfo('WS', `[${reqId}] message_complete textLen=${fullText.length} thoughtLen=${fullThought.length}`);
           settled = true;
           cleanupListeners();
-          if (sessionState.isExtension) {
-            // 浏览器扩展在同一 conversationId 下保持单条长连接，避免短时间内重连触发 limitExceededException
+          if (sessionState.isWeb) {
+            // Quick 网页在同一 conversationId 下保持单条长连接，避免短时间内重连触发 limitExceededException
             if (!sessionState.keepaliveTimer) {
               sessionState.keepaliveTimer = setInterval(() => {
                 try {
@@ -1900,7 +1888,8 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
           settled = true;
           cleanupListeners();
           closeWs();
-          reject(new Error(msg.payload?.message || msg.message || msg.error || 'Quick WS error'));
+          const detail = msg.payload ?? msg;
+          reject(new Error(detail.message || msg.message || msg.error || 'Quick WS error', { cause: detail }));
         }
       } catch (err) {
         logInfo('WS', `[${reqId}] message decode/handle error: ${err?.stack || err}`);
@@ -1912,13 +1901,18 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
     };
 
     const onError = (ev) => {
-      const detail = ev?.message || ev?.error?.message || ev?.type || 'unknown error';
+      const detail = sessionState.handshakeUnauthorized
+        ? 'HTTP 401'
+        : ev?.message || ev?.error?.message || ev?.type || 'unknown error';
       logInfo('WS', `[${reqId}] WebSocket error (${sessionState.resolvedHost}): ${detail}`);
       if (!settled) {
         settled = true;
         cleanupListeners();
         closeWs();
-        reject(new Error(`Quick WebSocket connection failed (${sessionState.resolvedHost}): ${detail}`));
+        reject(new QuickWsConnectionError(
+          `Quick WebSocket connection failed (${sessionState.resolvedHost}): ${detail}`,
+          { cause: ev?.error },
+        ));
       }
     };
 
@@ -1927,7 +1921,13 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
       if (!settled) {
         settled = true;
         cleanupListeners();
-        if (ev?.code && ev.code !== 1000 && !fullText && !fullThought) {
+        if (isWeb) {
+          closeWs();
+          const reason = sessionState.handshakeUnauthorized ? 'HTTP 401' : ev.reason;
+          reject(new QuickWsConnectionError(
+            `Quick WebSocket closed before turn completed (code=${ev.code}${reason ? `, reason=${reason}` : ''})`,
+          ));
+        } else if (ev?.code && ev.code !== 1000 && !fullText && !fullThought) {
           reject(new Error(`Quick WebSocket closed abnormally (code=${ev.code}${ev?.reason ? `, reason=${ev.reason}` : ''})`));
         } else {
           resolve({ text: fullText, thought: fullThought, usage, model: resolvedModel, toolCalls: [], finishReason: 'stop' });
@@ -1935,6 +1935,8 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
       }
     };
 
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
     ws.addEventListener('message', onMessage);
     ws.addEventListener('error', onError);
     ws.addEventListener('close', onClose);
@@ -1966,16 +1968,16 @@ function callQuickWsTurn({
   onDelta,
   onSessionCreated,
 }) {
-  const isExtension = provider === 'extension';
+  const isWeb = provider === 'web';
   const isAidp = provider === 'social' || provider === 'enterprise';
   const resolvedHost = wsHost || (serviceEndpoint ? new URL(serviceEndpoint).host : '') || (tenantUrl ? new URL(tenantUrl).host : '');
   if (!resolvedHost) {
     throw new Error('Missing Quick host in credentials JSON (wsHost / serviceEndpoint).');
   }
-  if (isExtension && (!cookie || !csrfToken || !accountId)) {
-    throw new Error('Missing browser extension credentials in credentials JSON (cookie, csrfToken, accountId).');
+  if (isWeb && (!cookie || !csrfToken || !accountId)) {
+    throw new Error('Missing Quick web credentials in credentials JSON (cookie, csrfToken, accountId).');
   }
-  if (!isExtension && !jwt) {
+  if (!isWeb && !jwt) {
     throw new Error('Missing Quick JWT in credentials JSON (jwt).');
   }
 
@@ -1986,21 +1988,17 @@ function callQuickWsTurn({
   let wsUrl;
   let headers;
   let protocols;
-  if (isExtension) {
-    const wsPath = getExtensionPathPrefix(
+  if (isWeb) {
+    const wsPath = getQuickAccountPath(
       'wsproxy/service/SpaceNeedleConversationService/operation/ChatBidirectionalStream',
       accountAlias
     );
-    const extOutpostId = outpostId && String(outpostId).startsWith('bext-')
-      ? outpostId
-      : `bext-${outpostId || crypto.randomUUID()}`;
     const params = new URLSearchParams({
       'wsproxy-protocol': 'rpc-v2-cbor',
       awsAccountId: accountId,
-      surfaceType: 'BROWSER_EXTENSION_CHROME',
+      surfaceType: 'WEB_EXPERIENCE',
       agentServiceType: 'UNIFIED_QUICK',
       mbtc: decodeURIComponent(csrfToken),
-      outpostId: extOutpostId,
       conversationId: workingSessionId,
     });
     if (runtimeArn) params.set('agentRuntimeArnOverride', runtimeArn);
@@ -2036,13 +2034,11 @@ function callQuickWsTurn({
   const ws = new WebSocket(wsUrl, protocols ? { headers, protocols } : { headers });
   ws.binaryType = 'arraybuffer';
 
-  let sent = false;
   const sendTurn = () => {
-    if (sent) return;
-    sent = true;
+    if (sessionState.promptSent) return;
     logInfo('WS', `[${reqId}] sending turn threadId=${threadId} mode=${agentMode} effort=${thinkingEffort} promptLen=${promptText.length}`);
     const payloadObj =
-      isAidp || isExtension
+      isAidp || isWeb
         ? {
             type: 'user_message',
             payload: {
@@ -2062,29 +2058,34 @@ function callQuickWsTurn({
             ...(agentId ? { agentId } : {}),
           };
     ws.send(
-      isExtension
-        ? encodeExtensionFrame(payloadObj)
+      isWeb
+        ? encodeWebProxyFrame(payloadObj)
         : isAidp
         ? encodeAidpInputEvent(payloadObj)
         : encodeGatewayFrame(payloadObj)
     );
+    sessionState.promptSent = true;
   };
 
   const sessionState = {
     ws,
     isAidp,
-    isExtension,
+    isWeb,
     threadId,
     resolvedHost,
+    promptSent: false,
+    handshakeUrl: isWeb ? wsUrl.replace(/^wss:/, 'https:') : null,
     keepaliveTimer: null,
     ttlTimer: null,
     onEstablished: () => sendTurn(),
   };
+  if (sessionState.handshakeUrl) pendingWebHandshakes.set(sessionState.handshakeUrl, sessionState);
   onSessionCreated?.(sessionState);
 
   ws.addEventListener('open', () => {
+    releaseWebHandshake(sessionState);
     logDebug('WS', `[${reqId}] WebSocket open`);
-    if (!isAidp && !isExtension) sendTurn();
+    if (!isAidp && !isWeb) sendTurn();
   });
 
   return attachWsSessionTurn(sessionState, { reqId, clientTools, signal, onThought, onDelta });
@@ -2135,14 +2136,12 @@ function isTokenExpiringSoon(creds, skewSeconds = 60) {
 }
 
 function isAuthError(err) {
-  const msg = String(err?.message || err || '').toLowerCase();
-  return (
-    msg.includes('401') ||
-    msg.includes('unauthorized') ||
-    msg.includes('expired') ||
-    msg.includes('invalid token') ||
-    msg.includes('connection failed')
-  );
+  const cause = err?.cause;
+  const status = cause?.statusCode ?? cause?.status;
+  if (Number(status) === 401) return true;
+  const detail = [err?.message, cause?.code, cause?.errorCode, cause?.message].join(' ');
+  return /\b401\b|\bunauthorized(?:exception)?\b|\bexpiredtoken(?:exception)?\b/i.test(detail) ||
+    /\b(?:invalid|expired) (?:token|credentials|session)\b|\b(?:token|credentials|session) (?:has |is |have )?expired\b/i.test(detail);
 }
 
 async function runServeCommand(flags) {
@@ -2155,9 +2154,10 @@ async function runServeCommand(flags) {
   const fileCreds = loadCredsFromFile(credsFile);
 
   const initialUsableUntil = fileCreds?.usableUntil ?? null;
+  const legacyCredentials = fileCreds?.provider === 'extension';
 
   const creds = {
-    provider: fileCreds?.provider || 'extension',
+    provider: legacyCredentials ? 'web' : (fileCreds?.provider || 'web'),
     cookie: normalizeCookieInput(fileCreds?.cookie || ''),
     csrfToken: fileCreds?.csrfToken || '',
     serviceEndpoint: fileCreds?.serviceEndpoint || '',
@@ -2173,12 +2173,12 @@ async function runServeCommand(flags) {
     usableUntil: Number.isFinite(Number(initialUsableUntil)) ? Number(initialUsableUntil) : null,
   };
 
-  // 若仅有 Cookie 而无 csrfToken，自动通过 /sn/start 提取 page-config；若完全没有凭证，打印登录 URL 引导交互输入
-  if (creds.provider === 'extension' && (!creds.cookie || !creds.csrfToken || !creds.accountId)) {
+  const webEndpoint = flags.endpoint || (legacyCredentials ? '' : creds.serviceEndpoint);
+  if (creds.provider === 'web' && (legacyCredentials || !creds.cookie || !creds.csrfToken || !creds.accountId)) {
     if (!creds.cookie) {
-      const loginUrl = buildExtensionLoginUrl({
-        region: flags.region || creds.region,
+      const loginUrl = buildWebChatUrl({
         accountAlias: flags.alias || creds.accountAlias,
+        endpointOverride: webEndpoint,
       });
       if (!process.stdin.isTTY && flags.cookie === undefined) {
         process.stderr.write(
@@ -2188,18 +2188,20 @@ async function runServeCommand(flags) {
         );
         process.exit(1);
       }
-      creds.cookie = await promptForCookieInteractive(loginUrl);
+      creds.cookie = flags.cookie || await promptForCookieInteractive(loginUrl);
     }
-    const fresh = await fetchExtensionConfigWithCookie({
+    const fresh = await fetchWebConfigWithCookie({
       cookie: creds.cookie,
       region: flags.region || creds.region,
       accountAlias: flags.alias || creds.accountAlias,
-      endpointOverride: flags.endpoint || creds.serviceEndpoint,
+      endpointOverride: webEndpoint,
     });
     Object.assign(creds, fresh);
-    saveCredsToFile(credsFile, creds);
-    process.stderr.write(`[quick-openai] Credentials saved to ${credsFile}\n`);
-  } else if (creds.provider !== 'extension' && (!creds.jwt || (!creds.wsHost && !creds.tenantUrl))) {
+    if (flags['no-save'] !== 'true') {
+      saveCredsToFile(credsFile, creds);
+      process.stderr.write(`[quick-openai] Credentials saved to ${credsFile}\n`);
+    }
+  } else if (creds.provider !== 'web' && (!creds.jwt || (!creds.wsHost && !creds.tenantUrl))) {
     process.stderr.write(
       'Error: Missing Quick credentials. Run `node aws-quick-openai-api.mjs creds` first.\n'
     );
@@ -2215,27 +2217,28 @@ async function runServeCommand(flags) {
     logInfo('SESSION', `Restored ${restoredSessions} session(s) from ${sessionsFile}`);
   }
 
-  // 并发安全的凭证刷新锁 (Single-Flight)：基于浏览器扩展逻辑用 Cookie 请求 /sn/start 刷新 csrfToken
+  // 并发请求共享一次网页凭证刷新。
   let refreshPromise = null;
   async function ensureFreshCredentials(force = false) {
+    if (refreshPromise) return refreshPromise;
     if (!force && !isTokenExpiringSoon(creds, skewSeconds)) {
       return creds;
     }
-    if (refreshPromise) return refreshPromise;
 
     refreshPromise = (async () => {
       if (!creds.cookie) {
-        const loginUrl = buildExtensionLoginUrl({ region: creds.region, accountAlias: creds.accountAlias });
+        const loginUrl = buildWebChatUrl({ accountAlias: creds.accountAlias, endpointOverride: creds.serviceEndpoint });
         throw new Error(`Cannot refresh without Cookie. Please sign in again at ${loginUrl} and run \`node aws-quick-openai-api.mjs creds\`.`);
       }
-      logInfo('AUTH', `Token ${force ? 'rejected/invalid' : 'expired or expiring soon'}, refreshing csrfToken via /sn/start...`);
-      const fresh = await fetchExtensionConfigWithCookie({
+      logInfo('AUTH', `Token ${force ? 'rejected/invalid' : 'expired or expiring soon'}, refreshing csrfToken via the web chat page...`);
+      const fresh = await fetchWebConfigWithCookie({
         cookie: creds.cookie,
         region: creds.region,
         accountAlias: creds.accountAlias,
         endpointOverride: creds.serviceEndpoint,
       });
       Object.assign(creds, fresh);
+      if (flags['no-save'] === 'true') return creds;
       try {
         saveCredsToFile(credsFile, creds);
         logInfo('AUTH', `Updated credentials file: ${credsFile} (usableUntil=${creds.usableUntil})`);
@@ -2281,7 +2284,6 @@ async function runServeCommand(flags) {
       });
     }
 
-    await ensureFreshCredentials(false);
     const rec = opts.sessionRec;
     const chunks = Array.isArray(opts.promptChunks) && opts.promptChunks.length > 0
       ? opts.promptChunks
@@ -2298,10 +2300,10 @@ async function runServeCommand(flags) {
             onDelta: undefined,
           };
 
-      // 浏览器扩展模式：若已有同一会话的活跃 WS 连接，直接复用该长连接发送本轮 user_message
-      if (rec?.activeWsSession?.isExtension && rec.activeWsSession.ws?.readyState === WebSocket.OPEN) {
+      // 网页版：若已有同一会话的活跃 WS 连接，直接复用该长连接发送本轮 user_message
+      if (rec?.activeWsSession?.isWeb && rec.activeWsSession.ws?.readyState === WebSocket.OPEN) {
         const active = rec.activeWsSession;
-        logInfo('WS', `[${opts.reqId || '-'}] reusing active extension WS threadId=${opts.threadId} promptLen=${chunkText.length}`);
+        logInfo('WS', `[${opts.reqId || '-'}] reusing active web WS threadId=${opts.threadId} promptLen=${chunkText.length}`);
         const payloadObj = {
           type: 'user_message',
           payload: {
@@ -2312,8 +2314,10 @@ async function runServeCommand(flags) {
             ...(opts.thinkingEffort && opts.thinkingEffort !== 'off' ? { thinking_effort: opts.thinkingEffort } : {}),
           },
         };
+        let promptSent = false;
         try {
           active.ws.send(encodeOutboundByMode(active, payloadObj));
+          promptSent = true;
           return await attachWsSessionTurn(active, {
             reqId: opts.reqId,
             clientTools: turnOpts.clientTools,
@@ -2322,42 +2326,53 @@ async function runServeCommand(flags) {
             onDelta: turnOpts.onDelta,
           });
         } catch (err) {
-          logInfo('WS', `[${opts.reqId || '-'}] active extension WS failed (${err.message}), reconnecting...`);
           await closeWsSession(active, true);
           rec.activeWsSession = null;
+          if (promptSent) throw err;
+          logInfo('WS', `[${opts.reqId || '-'}] active web WS failed before send (${err.message}), reconnecting...`);
         }
       } else if (rec?.activeWsSession) {
         await closeWsSession(rec.activeWsSession, true);
         rec.activeWsSession = null;
       }
 
-      if (creds.provider === 'extension') {
+      await ensureFreshCredentials(false);
+      if (creds.provider === 'web') {
         await sessionManager.acquireWsSlot(rec);
       }
 
+      let attemptSession;
       const runNewTurn = async () =>
         callQuickWsTurn({
           ...creds,
           ...turnOpts,
           workingSessionId: rec?.workingSessionId || opts.workingSessionId,
           onSessionCreated: (s) => {
-            if (rec && s.isExtension) rec.activeWsSession = s;
+            attemptSession = s;
+            if (rec && s.isWeb) rec.activeWsSession = s;
           },
         });
 
+      let refreshedAfterAuthError = false;
+      let retriedConnection = false;
       for (let attempt = 0; attempt < 3; attempt++) {
+        attemptSession = null;
+        opts.signal?.throwIfAborted();
         try {
           return await runNewTurn();
         } catch (err) {
+          if (creds.provider === 'web' && attemptSession?.promptSent) throw err;
+          if (attempt === 2 || opts.signal?.aborted) throw err;
           const msg = String(err?.message || '');
-          if (isAuthError(err) && creds.cookie && attempt === 0) {
+          const authError = isAuthError(err);
+          if (authError && creds.cookie && !refreshedAfterAuthError) {
+            refreshedAfterAuthError = true;
             await ensureFreshCredentials(true);
             continue;
           }
           if (
-            creds.provider === 'extension' &&
-            (msg.includes('limitExceededException') || msg.includes('Tenant service stream error')) &&
-            attempt < 2
+            creds.provider === 'web' &&
+            (msg.includes('limitExceededException') || msg.includes('Tenant service stream error'))
           ) {
             if (msg.includes('Too many active connections')) {
               const evicted = await sessionManager.evictOldestIdleWs(rec);
@@ -2369,6 +2384,12 @@ async function runServeCommand(flags) {
               rec.activeWsSession = null;
             }
             await new Promise((r) => setTimeout(r, 500));
+            continue;
+          }
+          if (creds.provider === 'web' && err instanceof QuickWsConnectionError &&
+              !retriedConnection && !authError) {
+            retriedConnection = true;
+            await new Promise((resolve) => setTimeout(resolve, 500));
             continue;
           }
           throw err;
@@ -2653,7 +2674,7 @@ async function runServeCommand(flags) {
   });
 
   server.listen(port, host, () => {
-    logInfo('SERVER', `Listening on http://${host}:${port}/v1 (provider=${creds.provider}, debug=${DEBUG_ENABLED})`);
+    logInfo('SERVER', `Listening on http://${host}:${server.address().port}/v1 (provider=${creds.provider}, debug=${DEBUG_ENABLED})`);
   });
 }
 
@@ -2681,10 +2702,10 @@ function parseCli(argv) {
 }
 
 function printHelp() {
-  process.stdout.write(`quick-openai - AWS Quick 浏览器扩展凭证获取与 OpenAI Compatible API 代理 (纯 Node.js 标准库)
+  process.stdout.write(`quick-openai - AWS Quick 网页凭证获取与 OpenAI Compatible API 代理 (纯 Node.js 标准库)
 
 Usage:
-  node aws-quick-openai-api.mjs creds [--region us-east-1] [--alias <dir>] [--cookie <cookie>] [--relogin] [--creds-file <path>]
+  node aws-quick-openai-api.mjs creds [--alias <account>] [--endpoint <origin>] [--region us-east-1] [--cookie <cookie>] [--relogin] [--creds-file <path>]
   node aws-quick-openai-api.mjs serve [--host 127.0.0.1] [--port 8080] [--creds-file <path>] [--sessions-file <path>] [--api-key <key>] [--debug]
 
 Options:

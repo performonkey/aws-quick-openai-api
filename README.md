@@ -1,6 +1,6 @@
 # aws-quick
 
-将 **AWS Quick** 代理为标准 **OpenAI Compatible API** 的本地服务（基于 Node.js 内置标准库，无需额外安装依赖）。
+将 **AWS Quick** 代理为标准 **OpenAI Compatible API** 的本地服务。代理连接 AWS Quick 网页 API，使用 Node.js 内置标准库。
 
 ## 功能特性
 
@@ -18,19 +18,21 @@
 ### 1. 登录并保存凭证
 
 ```bash
-node aws-quick-openai-api.mjs creds
+node aws-quick-openai-api.mjs creds --alias <account>
 ```
 
-按终端提示操作：
+将 `<account>` 替换为聊天页 URL 中 `/sn/account/` 后面的账号标识。按终端提示操作。
 1. 在浏览器中打开终端输出的登录链接完成登录。
-2. 登录成功后打开浏览器 DevTools -> **Network** 面板，选中发往 `quick.aws.com/sn/account/...` 或 `quicksight.aws.amazon.com/sn/account/...` 的请求，复制 **Request Headers** 中完整的 **`cookie:`** 值。
+2. 登录成功后打开浏览器 DevTools -> **Network** 面板，选中聊天页 `/sn/account/<account>/start/chat` 的文档请求，复制 **Request Headers** 中完整的 **`cookie:`** 值。
 3. 粘贴回终端并按回车确认，凭证会自动保存到 `./credentials.json`。
 
-如需重新登录，可运行：
+已有扩展凭证时，服务启动会尝试用缓存 Cookie 获取网页凭证。如果 AWS 要求重新登录，运行以下命令并复制聊天页的新 Cookie。
 
 ```bash
-node aws-quick-openai-api.mjs creds --relogin
+node aws-quick-openai-api.mjs creds --alias <account> --relogin
 ```
+
+如果登录后的聊天页使用区域域名，首次运行 `creds` 时加上 `--endpoint <origin>`，例如 `--endpoint https://us-east-1.quicksight.aws.amazon.com`。
 
 ### 2. 启动本地代理服务
 
@@ -68,3 +70,13 @@ curl -X POST http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 在支持 OpenAI 接口的客户端（如 Claude Code、Cursor、Continue、Open WebUI 等）中，将 **Base URL** 设为 `http://127.0.0.1:8080/v1`，模型填写 `quick-smart`、`quick-balanced` 或 `quick-fast` 即可使用。
+
+## 真实 API 测试
+
+保存有效的网页凭证后，运行以下命令。每个用例启动独立的本地代理，用于检查模型列表或向 AWS Quick 发送测试提示，验证 JSON 和 SSE 模式下的普通聊天、工具调用及工具结果回传。
+
+```bash
+node --test quick-web-live.test.mjs
+```
+
+默认读取项目目录下的 `credentials.json`。设置 `QUICK_LIVE_CREDS_FILE` 可指定凭证文件。测试使用临时会话目录，退出时自动清理。
