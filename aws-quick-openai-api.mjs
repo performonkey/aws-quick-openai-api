@@ -909,39 +909,53 @@ function splitPromptIntoChunks(bodyText, toolSection) {
   });
 }
 
-function extractToolCallsFromText(text) {
-  const toolCalls = [];
-  const regex = new RegExp(`${TOOL_CALL_OPEN}\\s*([\\s\\S]*?)\\s*${TOOL_CALL_CLOSE}`, 'g');
-  let cleanText = text;
-  let match;
-  let idx = 0;
-
-  while ((match = regex.exec(text)) !== null) {
-    const rawJson = match[1].trim();
-    try {
-      const parsed = JSON.parse(rawJson);
-      if (parsed && typeof parsed.name === 'string') {
-        toolCalls.push({
-          index: idx++,
-          id: `call_${crypto.randomBytes(12).toString('hex')}`,
-          type: 'function',
-          function: {
-            name: parsed.name,
-            arguments:
-              typeof parsed.arguments === 'string'
-                ? parsed.arguments
-                : JSON.stringify(parsed.arguments ?? {}),
-          },
-        });
-      }
-    } catch {
-      // 忽略解析失败的片段
+function findToolCallClose(text, start, final) {
+  // 跳过 JSON 字符串，含尚未收齐的流式字符串。
+  const tokens = /"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|(<\/\w+>)[ \t]*(?=\r?\n|$)/g;
+  tokens.lastIndex = start;
+  for (let match; (match = tokens.exec(text)) !== null;) {
+    if (match[1] && (final || tokens.lastIndex < text.length)) {
+      return { index: match.index, end: match.index + match[1].length };
     }
   }
+  return null;
+}
 
-  if (toolCalls.length > 0) {
-    cleanText = text.replace(regex, '').trim();
+function parseTextToolCall(rawJson, index) {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (typeof parsed?.name !== 'string') return null;
+    return {
+      index,
+      id: `call_${crypto.randomBytes(12).toString('hex')}`,
+      type: 'function',
+      function: {
+        name: parsed.name,
+        arguments: typeof parsed.arguments === 'string'
+          ? parsed.arguments
+          : JSON.stringify(parsed.arguments ?? {}),
+      },
+    };
+  } catch {
+    return null;
   }
+}
+
+function extractToolCallsFromText(text) {
+  const toolCalls = [];
+  const textParts = [];
+  let offset = 0;
+  for (let open; (open = text.indexOf(TOOL_CALL_OPEN, offset)) !== -1;) {
+    const start = open + TOOL_CALL_OPEN.length;
+    const close = findToolCallClose(text, start, true);
+    if (!close) break;
+    const call = parseTextToolCall(text.slice(start, close.index), toolCalls.length);
+    if (call) toolCalls.push(call);
+    textParts.push(text.slice(offset, open));
+    offset = close.end;
+  }
+  textParts.push(text.slice(offset));
+  const cleanText = toolCalls.length ? textParts.join('').trim() : text;
   return { toolCalls, cleanText };
 }
 
@@ -1018,7 +1032,7 @@ function convertQuickTagsToMarkdown(text) {
 /**
  * 实时流式标签过滤器：
  * - 普通文本实时推送，除末尾可能匹配特殊标签前缀的字符外不阻塞
- * - 拦截 <qw_tool_call>...</qw_tool_call> 并解析为 tool_calls 回调
+ * - 拦截 <qw_tool_call> 工具调用，接受行尾的 </\w+> 结束标签
  * - 自动将 <sources>、<decisions>/<decision>、<artifact> 实时转换为标准 Markdown 格式
  */
 function createStreamingToolFilter({ onText, onToolCall }) {
@@ -1061,7 +1075,7 @@ function createStreamingToolFilter({ onText, onToolCall }) {
     return best;
   }
 
-  function processBuffer() {
+  function processBuffer(final = false) {
     while (buf.length > 0) {
       if (state === 'text') {
         const hit = findEarliestTag(buf);
@@ -1138,30 +1152,18 @@ function createStreamingToolFilter({ onText, onToolCall }) {
         }
         break;
       } else if (state === 'tool') {
-        const closeIdx = buf.indexOf(TOOL_CALL_CLOSE);
-        if (closeIdx === -1) break;
-        const rawJson = buf.slice(0, closeIdx).trim();
-        buf = buf.slice(closeIdx + TOOL_CALL_CLOSE.length);
-        state = 'text';
-        try {
-          const parsed = JSON.parse(rawJson);
-          if (parsed && typeof parsed.name === 'string') {
-            onToolCall?.({
-              index: toolIndex++,
-              id: `call_${crypto.randomBytes(12).toString('hex')}`,
-              type: 'function',
-              function: {
-                name: parsed.name,
-                arguments:
-                  typeof parsed.arguments === 'string'
-                    ? parsed.arguments
-                    : JSON.stringify(parsed.arguments ?? {}),
-              },
-            });
+        if (!buf.includes('>')) break;
+        const close = findToolCallClose(buf, 0, final);
+        if (!close) break;
+        if (onToolCall) {
+          const call = parseTextToolCall(buf.slice(0, close.index), toolIndex);
+          if (call) {
+            toolIndex++;
+            onToolCall(call);
           }
-        } catch {
-          // 忽略格式错误的块
         }
+        buf = buf.slice(close.end);
+        state = 'text';
       } else {
         const closeMap = {
           sources: '</sources>',
@@ -1196,6 +1198,7 @@ function createStreamingToolFilter({ onText, onToolCall }) {
       processBuffer();
     },
     flush() {
+      if (state === 'tool') processBuffer(true);
       if (buf.length > 0) {
         if (state === 'text') onText(buf);
         else if (state === 'artifact_body') onText(`${buf}\n\`\`\``);

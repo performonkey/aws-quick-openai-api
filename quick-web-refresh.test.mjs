@@ -108,6 +108,21 @@ function installMockUpstream(record, requestHeaders) {
           return;
         }
         if (scenario === 'reuse' && number === 1) Date.now = () => now() + 2 * 60 * 60 * 1000;
+        if (scenario === 'text-tool-tag' || scenario === 'inline-tool-tag') {
+          const opening = '<qw_tool_call>{"name":"write","arguments":{"content":"';
+          const chunks = scenario === 'text-tool-tag'
+            ? [
+                'before\n', opening, '</invoke>', ' \\"quoted\\""}}</custom_',
+                '42> \r', '\n', opening, 'second"}}</qw_tool_call>', '\n',
+                opening, 'third"}}</invoke>',
+              ]
+            : [opening, 'inline"}}</invoke>', ' keep this text'];
+          for (const delta of chunks) {
+            this.deliver({ type: 'text_delta', payload: { delta } });
+          }
+          this.deliver({ type: 'done' });
+          return;
+        }
         this.deliver({ type: 'done', payload: { text: 'OK' } });
       });
     }
@@ -284,3 +299,42 @@ test('原生工具调用使用 OpenAI 调用 ID 回传，并在原 WebSocket 恢
   assert.equal(finalChoice.message.content, 'fixture-result');
   assert.deepEqual(proxy.events, ['mock:connect old-csrf', 'mock:send', 'mock:tool-result upstream-call-1 fixture-result']);
 });
+
+for (const stream of [false, true]) {
+  const mode = stream ? 'SSE' : 'JSON';
+  const tools = [{ type: 'function', function: { name: 'write', parameters: { type: 'object' } } }];
+
+  function choicesFromResponse({ status, body }) {
+    assert.equal(status, 200);
+    if (!stream) return JSON.parse(body).choices;
+    const frames = body.split(/\r?\n/).filter((line) => line.startsWith('data: ')).map((line) => line.slice(6));
+    assert.equal(frames.pop(), '[DONE]');
+    return frames.flatMap((frame) => JSON.parse(frame).choices);
+  }
+
+  test(`${mode} 工具调用接受行尾的任意单词结束标签，保留参数中的标签`, async (t) => {
+    const proxy = await startProxy(t, 'text-tool-tag');
+    const choices = choicesFromResponse(await proxy.chat(first, { stream, tools }));
+    const calls = choices.flatMap((choice) => choice.message?.tool_calls ?? choice.delta?.tool_calls ?? []);
+    assert.ok(choices.some((choice) => choice.finish_reason === 'tool_calls'));
+    assert.deepEqual(calls.map((call) => ({
+      name: call.function.name,
+      ...JSON.parse(call.function.arguments),
+    })), [
+      { name: 'write', content: '</invoke> "quoted"' },
+      { name: 'write', content: 'second' },
+      { name: 'write', content: 'third' },
+    ]);
+    const text = choices.map((choice) => choice.message?.content ?? choice.delta?.content ?? '').join('');
+    assert.equal(text.trim(), 'before');
+  });
+
+  test(`${mode} 工具调用保留同一行仍有后续文本的结束标签`, async (t) => {
+    const proxy = await startProxy(t, 'inline-tool-tag');
+    const choices = choicesFromResponse(await proxy.chat(first, { stream, tools }));
+    assert.ok(choices.some((choice) => choice.finish_reason === 'stop'));
+    assert.ok(choices.every((choice) => !(choice.message?.tool_calls ?? choice.delta?.tool_calls)?.length));
+    const text = choices.map((choice) => choice.message?.content ?? choice.delta?.content ?? '').join('');
+    assert.equal(text, '<qw_tool_call>{"name":"write","arguments":{"content":"inline"}}</invoke> keep this text');
+  });
+}

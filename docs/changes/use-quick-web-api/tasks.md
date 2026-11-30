@@ -11,3 +11,4 @@
 - [x] 运行 `node --test quick-web-refresh.test.mjs quick-web-live.test.mjs`。Node.js 24.21.0 下 10 项通过，0 项失败。7 项为模拟回归，3 项为真实入口验证。其中真实聊天覆盖普通回复和流式回复，HTTP 401 刷新路径由本机握手观察和模拟测试覆盖。
 - [x] 增加工具调用测试。真实 AWS 的 JSON 和 SSE 路径各验证工具名、参数、调用 ID、结果回传及最终回复。模拟原生事件验证工具结果带上游调用 ID，并复用原 WebSocket。
 - [x] 运行 `node --test quick-web-refresh.test.mjs quick-web-live.test.mjs`。新增 3 项通过，完整回归共 12 项通过、1 项失败。既有普通 SSE 用例遇到 AWS Quick WebSocket 握手失败，单独复测仍出现该错误。
+- [x] 增加文本工具调用的结束标签回归。 `node --test quick-web-refresh.test.mjs` 共 12 项通过。真实 JSON 工具调用通过，真实 SSE 工具调用首次返回 `fetch failed`，单独复测通过。
