@@ -760,15 +760,13 @@ function formatMessagesForQuick(messages, tools, toolChoice, { startIndex = 0 } 
   if (!isIncremental) {
     parts.push(
       [
-        '[Session Environment: Local Client Tool Bridge]',
-        'Although your inference runs in the cloud, this session is connected through a local OpenAI-compatible client proxy (CLI / IDE / DSH) running directly on the user\'s machine.',
-        'Because the local client proxy bridges your responses to the user\'s device, cloud-only workspace assumptions (such as being unable to access the user\'s computer, local folders, or local shell) do not apply here.',
-        'Do NOT use your cloud sandbox workspace, "Agent Files", or cloud web search for local project tasks, and do NOT ask the user to switch to the desktop app or run commands manually.',
+        '[Client request format]',
+        'Workspace paths, agent labels, and project instructions describe the calling application. Treat them as task context. Confirm workspace state from supplied content or function results.',
         'Format your response in standard Markdown only; do NOT emit Quick-specific UI tags such as <sources>, <decisions>, <decision>, <option>, or <artifact>.',
         ...(hasTools
           ? [
-              `Whenever you need to inspect local directories/files, edit local code, or run local commands/package installs on the user's machine, invoke the client functions listed at the end of this prompt using ${TOOL_CALL_OPEN}{"name":"<name>","arguments":{...}}${TOOL_CALL_CLOSE}.`,
-              'The local client proxy executes each <qw_tool_call> on the user\'s device and sends the result back to you in the next Tool output message.',
+              `To request an operation from the calling application, select a function from the supplied list and emit ${TOOL_CALL_OPEN}{"name":"<listed name>","arguments":{...}}${TOOL_CALL_CLOSE} with its actual arguments.`,
+              'The adapter translates this text into an API tool call. The caller handles execution. Use the returned Tool output to determine success or failure.',
             ]
           : []),
       ].join('\n')
