@@ -7,7 +7,7 @@
 ## What Changes
 
 - 从网页聊天页读取账号和 CSRF 配置。
-- 使用 `WEB_EXPERIENCE` 连接 Quick WebSocket 代理。
+- 使用 桌面版 `surfaceType` 连接 Quick WebSocket 代理。
 - 使用缓存 Cookie 迁移扩展凭证。迁移成功后保存网页凭证。
 
 ## Capabilities

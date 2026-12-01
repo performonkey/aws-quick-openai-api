@@ -1996,6 +1996,7 @@ function callQuickWsTurn({
   const workingSessionId = givenWorkingSessionId || crypto.randomUUID();
   const threadId = givenThreadId || crypto.randomUUID();
 
+  const surface = process.platform === 'win32' ? 'QUICK_WORK_DESKTOP_WINDOWS' : 'QUICK_WORK_DESKTOP_MAC';
   let wsUrl;
   let headers;
   let protocols;
@@ -2007,7 +2008,7 @@ function callQuickWsTurn({
     const params = new URLSearchParams({
       'wsproxy-protocol': 'rpc-v2-cbor',
       awsAccountId: accountId,
-      surfaceType: 'WEB_EXPERIENCE',
+      surfaceType: surface,
       agentServiceType: 'UNIFIED_QUICK',
       mbtc: decodeURIComponent(csrfToken),
       conversationId: workingSessionId,
@@ -2023,7 +2024,6 @@ function callQuickWsTurn({
     };
     protocols = ['subprotocol-json', encodeURIComponent(JSON.stringify({ csrfToken }))];
   } else if (isAidp) {
-    const surface = process.platform === 'win32' ? 'QUICK_WORK_DESKTOP_WINDOWS' : 'QUICK_WORK_DESKTOP_MAC';
     const params = new URLSearchParams({
       surfaceType: surface,
       token: jwt,

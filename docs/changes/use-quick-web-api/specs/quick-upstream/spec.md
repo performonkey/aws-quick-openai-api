@@ -2,7 +2,7 @@
 
 ### Requirement: AWS Quick 网页上游
 
-代理 MUST 从网页聊天页提取账号和 CSRF 配置，并以 `WEB_EXPERIENCE` 建立聊天连接。
+代理 MUST 从网页聊天页提取账号和 CSRF 配置，并以 桌面版 `surfaceType` 建立聊天连接。
 
 #### Scenario: 获取网页凭证
 

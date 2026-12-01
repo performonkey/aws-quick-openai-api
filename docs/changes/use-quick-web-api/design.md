@@ -4,7 +4,7 @@
 [聊天页 Cookie] ──▶ [网页账号与 CSRF 配置] ──▶ [Quick WebSocket 代理] ──▶ [OpenAI 客户端]
 ```
 
-凭证获取和刷新请求聊天页，使用最终页面源建立 WebSocket。WebSocket 请求设置 `surfaceType=WEB_EXPERIENCE`，沿用 RPC v2 CBOR 帧和已有对话 ID。每个会话复用自己的连接。
+凭证获取和刷新请求聊天页，使用最终页面源建立 WebSocket。WebSocket 请求设置 桌面版 `surfaceType`（Windows 为 `QUICK_WORK_DESKTOP_WINDOWS`，其他平台为 `QUICK_WORK_DESKTOP_MAC`），沿用 RPC v2 CBOR 帧和已有对话 ID。每个会话复用自己的连接。
 
 旧凭证文件提供迁移用的 Cookie。服务从网页重新取得账号和 CSRF 配置后，再原子替换凭证文件。登录失败时保留原文件。
 
