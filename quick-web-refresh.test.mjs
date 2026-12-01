@@ -51,6 +51,15 @@ function installMockUpstream(record, requestHeaders) {
       record('mock:connect', options.headers['x-amzn-csrf-token']);
 
       queueMicrotask(() => {
+        if (scenario === 'forbidden') {
+          const handshake = new URL(url.replace(/^wss:/, 'https:'));
+          requestHeaders.publish({
+            request: { origin: handshake.origin, path: handshake.pathname + handshake.search },
+            response: { statusCode: 403 },
+          });
+          this.dispatchEvent(new Event('error'));
+          return;
+        }
         if (scenario === 'auth-rejected' || (number === 1 && ['auth', 'network'].includes(scenario))) {
           const handshake = new URL(url.replace(/^wss:/, 'https:'));
           if (scenario !== 'auth-rejected') {
@@ -243,6 +252,14 @@ test('通用握手错误重连一次，保留现有凭证', async (t) => {
   const proxy = await startProxy(t, 'network');
   assert.equal((await proxy.chat(first)).status, 200);
   assert.deepEqual(proxy.events, ['mock:connect old-csrf', 'mock:connect old-csrf', 'mock:send']);
+});
+
+test('握手错误事件缺少详情时，返回 HTTP 403', async (t) => {
+  const proxy = await startProxy(t, 'forbidden');
+  const { status, body } = await proxy.chat(first);
+  assert.equal(status, 500);
+  assert.match(body, /HTTP 403/);
+  assert.deepEqual(proxy.events, ['mock:connect old-csrf', 'mock:connect old-csrf']);
 });
 
 test('新连接发送后发生流错误，转发部分回复和错误，发送一次', async (t) => {

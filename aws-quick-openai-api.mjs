@@ -412,12 +412,18 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
   const resolvedAlias = accountAlias || extractAliasFromRawInput(cookie);
   const url = buildWebChatUrl({ accountAlias: resolvedAlias, endpointOverride });
   const initialOrigin = new URL(url).origin;
+  const startedAt = performance.now();
   const signal = AbortSignal.timeout(WEB_CONFIG_TIMEOUT_MS);
 
   let currentUrl = url;
   let mergedCookie = cleanCookie;
   let resp;
   const reportTimeout = (error) => {
+    const code = error.cause?.code ?? error.code;
+    logDebug('WEB', `config request failed host=${new URL(currentUrl).hostname} elapsedMs=${Math.round(performance.now() - startedAt)}`, {
+      timeout: error.name === 'TimeoutError',
+      code: typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code) ? code : undefined,
+    });
     if (error.name !== 'TimeoutError') throw error;
     throw new Error(
       `Quick web validation aborted due to timeout after ${WEB_CONFIG_TIMEOUT_MS / 1000}s (host: ${new URL(currentUrl).hostname}). Check connectivity from the Node.js terminal to this host and retry.`,
@@ -426,6 +432,8 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
   };
   // 若同域或跳转到另一区域的 quicksight.aws.amazon.com / quick.aws.com，自动携带 Cookie 跟随（最多 4 跳）
   for (let hop = 0; hop < 4; hop++) {
+    const host = new URL(currentUrl).hostname;
+    logDebug('WEB', `config request host=${host} hop=${hop + 1} timeoutMs=${WEB_CONFIG_TIMEOUT_MS}`);
     resp = await fetch(currentUrl, {
       method: 'GET',
       redirect: 'manual',
@@ -436,6 +444,7 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       },
     }).catch(reportTimeout);
+    logDebug('WEB', `config headers host=${host} status=${resp.status} elapsedMs=${Math.round(performance.now() - startedAt)}`);
 
     const setCookies = typeof resp.headers.getSetCookie === 'function'
       ? resp.headers.getSetCookie()
@@ -474,6 +483,7 @@ async function fetchWebConfigWithCookie({ cookie, region = 'us-east-1', accountA
   }
 
   const html = await resp.text().catch(reportTimeout);
+  logDebug('WEB', `config body received elapsedMs=${Math.round(performance.now() - startedAt)}`);
   const pageConfig = extractScriptJsonById(html, 'page-config');
   const clientConfig = extractScriptJsonById(html, 'client-config');
 
@@ -1725,9 +1735,16 @@ class QuickWsConnectionError extends Error {}
 const pendingWebHandshakes = new Map();
 // Node 的 WebSocket error 事件可能省略握手响应的 HTTP 状态。
 subscribe('undici:request:headers', ({ request, response }) => {
-  if (response.statusCode !== 401) return;
+  if (response.statusCode < 300) return;
   const session = pendingWebHandshakes.get(`${request.origin}${request.path}`);
-  if (session) session.handshakeUnauthorized = true;
+  if (session) session.handshakeStatus = response.statusCode;
+});
+
+subscribe('undici:request:error', ({ request, error }) => {
+  const session = pendingWebHandshakes.get(`${request.origin}${request.path}`);
+  if (session && /^[A-Z][A-Z0-9_]+$/.test(error?.code ?? '')) {
+    session.handshakeErrorCode = error.code;
+  }
 });
 
 function releaseWebHandshake(session) {
@@ -1910,9 +1927,16 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
     };
 
     const onError = (ev) => {
-      const detail = sessionState.handshakeUnauthorized
-        ? 'HTTP 401'
-        : ev?.message || ev?.error?.message || ev?.type || 'unknown error';
+      const detail = sessionState.handshakeStatus
+        ? `HTTP ${sessionState.handshakeStatus}`
+        : ev?.message || ev?.error?.message || sessionState.handshakeErrorCode ||
+          'No HTTP status or network error details available';
+      if (sessionState.handshakeUrl) {
+        logDebug('WS', `[${reqId}] handshake failed host=${sessionState.resolvedHost} elapsedMs=${Math.round(performance.now() - sessionState.handshakeStartedAt)}`, {
+          status: sessionState.handshakeStatus,
+          code: sessionState.handshakeErrorCode,
+        });
+      }
       logInfo('WS', `[${reqId}] WebSocket error (${sessionState.resolvedHost}): ${detail}`);
       if (!settled) {
         settled = true;
@@ -1932,7 +1956,7 @@ function attachWsSessionTurn(sessionState, { reqId = '-', clientTools, signal, o
         cleanupListeners();
         if (isWeb) {
           closeWs();
-          const reason = sessionState.handshakeUnauthorized ? 'HTTP 401' : ev.reason;
+          const reason = sessionState.handshakeStatus ? `HTTP ${sessionState.handshakeStatus}` : ev.reason;
           reject(new QuickWsConnectionError(
             `Quick WebSocket closed before turn completed (code=${ev.code}${reason ? `, reason=${reason}` : ''})`,
           ));
@@ -2038,7 +2062,8 @@ function callQuickWsTurn({
     headers = { Authorization: `Bearer ${jwt}`, 'x-amzn-qs-internal-trace-id': traceId };
   }
 
-  logDebug('WS', `[${reqId}] dialing ${wsUrl.replace(/(token|mbtc)=[^&]+/g, '$1=<redacted>')}`);
+  const handshakeStartedAt = performance.now();
+  logDebug('WS', `[${reqId}] handshake start host=${resolvedHost} provider=${provider}`);
 
   const ws = new WebSocket(wsUrl, protocols ? { headers, protocols } : { headers });
   ws.binaryType = 'arraybuffer';
@@ -2082,6 +2107,7 @@ function callQuickWsTurn({
     isWeb,
     threadId,
     resolvedHost,
+    handshakeStartedAt,
     promptSent: false,
     handshakeUrl: isWeb ? wsUrl.replace(/^wss:/, 'https:') : null,
     keepaliveTimer: null,
@@ -2093,7 +2119,7 @@ function callQuickWsTurn({
 
   ws.addEventListener('open', () => {
     releaseWebHandshake(sessionState);
-    logDebug('WS', `[${reqId}] WebSocket open`);
+    logDebug('WS', `[${reqId}] handshake open host=${resolvedHost} elapsedMs=${Math.round(performance.now() - handshakeStartedAt)}`);
     if (!isAidp && !isWeb) sendTurn();
   });
 
@@ -2398,6 +2424,7 @@ async function runServeCommand(flags) {
           if (creds.provider === 'web' && err instanceof QuickWsConnectionError &&
               !retriedConnection && !authError) {
             retriedConnection = true;
+            logDebug('WS', `[${opts.reqId || '-'}] retrying handshake delayMs=500`);
             await new Promise((resolve) => setTimeout(resolve, 500));
             continue;
           }
