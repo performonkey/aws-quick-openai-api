@@ -938,23 +938,32 @@ function findToolCallClose(text, start, final) {
 }
 
 function parseTextToolCall(rawJson, index) {
+  let parsed;
   try {
-    const parsed = JSON.parse(rawJson);
-    if (typeof parsed?.name !== 'string') return null;
-    return {
-      index,
-      id: `call_${crypto.randomBytes(12).toString('hex')}`,
-      type: 'function',
-      function: {
-        name: parsed.name,
-        arguments: typeof parsed.arguments === 'string'
-          ? parsed.arguments
-          : JSON.stringify(parsed.arguments ?? {}),
-      },
-    };
+    parsed = JSON.parse(rawJson);
   } catch {
-    return null;
+    if (!rawJson.trimEnd().endsWith('}')) return null;
+    try {
+      parsed = JSON.parse(`${rawJson}}`);
+    } catch {
+      return null;
+    }
+    // 只补全外层工具调用对象，要求 arguments 已是完整的 JSON 对象。
+    const args = parsed?.arguments;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return null;
   }
+  if (typeof parsed?.name !== 'string') return null;
+  return {
+    index,
+    id: `call_${crypto.randomBytes(12).toString('hex')}`,
+    type: 'function',
+    function: {
+      name: parsed.name,
+      arguments: typeof parsed.arguments === 'string'
+        ? parsed.arguments
+        : JSON.stringify(parsed.arguments ?? {}),
+    },
+  };
 }
 
 function extractToolCallsFromText(text) {
@@ -967,7 +976,7 @@ function extractToolCallsFromText(text) {
     if (!close) break;
     const call = parseTextToolCall(text.slice(start, close.index), toolCalls.length);
     if (call) toolCalls.push(call);
-    textParts.push(text.slice(offset, open));
+    textParts.push(text.slice(offset, call ? open : close.end));
     offset = close.end;
   }
   textParts.push(text.slice(offset));
@@ -1176,6 +1185,8 @@ function createStreamingToolFilter({ onText, onToolCall }) {
           if (call) {
             toolIndex++;
             onToolCall(call);
+          } else {
+            onText(TOOL_CALL_OPEN + buf.slice(0, close.end));
           }
         }
         buf = buf.slice(close.end);

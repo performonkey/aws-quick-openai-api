@@ -117,6 +117,24 @@ function installMockUpstream(record, requestHeaders) {
           return;
         }
         if (scenario === 'reuse' && number === 1) Date.now = () => now() + 2 * 60 * 60 * 1000;
+        if (['swift-fenced-bash-tool', 'missing-outer-brace', 'malformed-bash-tool', 'mixed-bash-tools'].includes(scenario)) {
+          const call = String.raw`<qw_tool_call>{"name":"bash","arguments":{"description":"确认删除与注释修改是否已落盘，并查看当前改动","command":"cd /home/liujh/workspaces/aipy/.agents/worktrees/character-mixed-models/desktop && grep -rn 'resolveVRMPackage\\|resolveLive2DPackage\\|selectedModelType' src | head; echo refs-exit=$?; git status --short; git diff --stat | tail -8"}}</qw_tool_call>`;
+          const incomplete = call.replace('}}</qw_tool_call>', '}</qw_tool_call>');
+          const chunks = scenario === 'swift-fenced-bash-tool'
+            ? [
+                '```swift\n上一条删除命令没有返回结果,我不知道它是否执行成功。先查实际状态,再决定要不要重做。\n\n',
+                call,
+                '\n```',
+              ]
+            : ['我重发状态检查,这次只做一件事,等结果回来再继续。\n\n', incomplete];
+          if (scenario === 'malformed-bash-tool') chunks[1] = incomplete.replaceAll(String.raw`\\|`, String.raw`\|`);
+          if (scenario === 'mixed-bash-tools') chunks.splice(1, 1, call.replace('}}</qw_tool_call>', '</qw_tool_call>'), '\n', call);
+          for (const delta of chunks) {
+            this.deliver({ type: 'text_delta', payload: { delta } });
+          }
+          this.deliver({ type: 'done' });
+          return;
+        }
         if (scenario === 'text-tool-tag' || scenario === 'inline-tool-tag') {
           const opening = '<qw_tool_call>{"name":"write","arguments":{"content":"';
           const chunks = scenario === 'text-tool-tag'
@@ -320,6 +338,7 @@ test('原生工具调用使用 OpenAI 调用 ID 回传，并在原 WebSocket 恢
 for (const stream of [false, true]) {
   const mode = stream ? 'SSE' : 'JSON';
   const tools = [{ type: 'function', function: { name: 'write', parameters: { type: 'object' } } }];
+  const bashTools = [{ type: 'function', function: { name: 'bash', parameters: { type: 'object' } } }];
 
   function choicesFromResponse({ status, body }) {
     assert.equal(status, 200);
@@ -353,5 +372,45 @@ for (const stream of [false, true]) {
     assert.ok(choices.every((choice) => !(choice.message?.tool_calls ?? choice.delta?.tool_calls)?.length));
     const text = choices.map((choice) => choice.message?.content ?? choice.delta?.content ?? '').join('');
     assert.equal(text, '<qw_tool_call>{"name":"write","arguments":{"content":"inline"}}</invoke> keep this text');
+  });
+
+  for (const [scenario, title] of [
+    ['swift-fenced-bash-tool', '解析 swift 代码块中以换行结束的 bash 工具调用'],
+    ['missing-outer-brace', '补全工具调用的单个外层右花括号'],
+  ]) {
+    test(`${mode} ${title}并保留反斜杠`, async (t) => {
+      const proxy = await startProxy(t, scenario);
+      const choices = choicesFromResponse(await proxy.chat(first, { stream, tools: bashTools }));
+      const calls = choices.flatMap((choice) => choice.message?.tool_calls ?? choice.delta?.tool_calls ?? []);
+      assert.ok(choices.some((choice) => choice.finish_reason === 'tool_calls'));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].function.name, 'bash');
+      assert.deepEqual(JSON.parse(calls[0].function.arguments), {
+        description: '确认删除与注释修改是否已落盘，并查看当前改动',
+        command: String.raw`cd /home/liujh/workspaces/aipy/.agents/worktrees/character-mixed-models/desktop && grep -rn 'resolveVRMPackage\|resolveLive2DPackage\|selectedModelType' src | head; echo refs-exit=$?; git status --short; git diff --stat | tail -8`,
+      });
+    });
+  }
+
+  test(`${mode} 保留含无效 JSON 转义的工具调用原文`, async (t) => {
+    const proxy = await startProxy(t, 'malformed-bash-tool');
+    const choices = choicesFromResponse(await proxy.chat(first, { stream, tools: bashTools }));
+    assert.ok(choices.some((choice) => choice.finish_reason === 'stop'));
+    assert.ok(choices.every((choice) => !(choice.message?.tool_calls ?? choice.delta?.tool_calls)?.length));
+    const text = choices.map((choice) => choice.message?.content ?? choice.delta?.content ?? '').join('');
+    assert.match(text, /^我重发状态检查,这次只做一件事,等结果回来再继续。\n\n<qw_tool_call>/);
+    assert.ok(text.includes(String.raw`resolveVRMPackage\|resolveLive2DPackage`));
+    assert.ok(text.endsWith('tail -8"}</qw_tool_call>'));
+  });
+
+  test(`${mode} 解析有效调用时仍保留同一回复中无法解析的工具调用原文`, async (t) => {
+    const proxy = await startProxy(t, 'mixed-bash-tools');
+    const choices = choicesFromResponse(await proxy.chat(first, { stream, tools: bashTools }));
+    const calls = choices.flatMap((choice) => choice.message?.tool_calls ?? choice.delta?.tool_calls ?? []);
+    assert.ok(choices.some((choice) => choice.finish_reason === 'tool_calls'));
+    assert.deepEqual(calls.map((call) => call.function.name), ['bash']);
+    const text = choices.map((choice) => choice.message?.content ?? choice.delta?.content ?? '').join('');
+    assert.equal(text.split('<qw_tool_call>').length - 1, 1);
+    assert.ok(text.trimEnd().endsWith('tail -8"</qw_tool_call>'));
   });
 }
